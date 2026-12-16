@@ -1,0 +1,7 @@
+# Passwords created by start.sh. Never commit this file.
+.env
+
+.DS_Store
+.idea/
+.vscode/
+*.zip

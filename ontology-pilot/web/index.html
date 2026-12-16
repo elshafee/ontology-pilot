@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ask the shop data</title>
+<style>
+  :root { color-scheme: light dark; --bg:#f6f7f5; --panel:#fff; --text:#1d2420; --soft:#5c6861; --line:#d5dbd6; --accent:#1f6b4a; --on-accent:#fff; --bad:#a3301f; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141916; --panel:#1c2320; --text:#e6ebe7; --soft:#9ba8a0; --line:#35403a; --accent:#6cc49a; --on-accent:#10201a; --bad:#f09a8a; } }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui, sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:48px 20px; }
+  h1 { font-size:28px; margin:0 0 4px; }
+  p { margin:0; }
+  .soft { color:var(--soft); }
+  form { display:flex; gap:8px; margin:28px 0 12px; }
+  input { flex:1; min-width:0; padding:12px 14px; font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:8px; }
+  button { font:inherit; cursor:pointer; border-radius:8px; border:1px solid var(--line); background:transparent; color:inherit; padding:6px 12px; }
+  form button { background:var(--accent); border-color:var(--accent); color:var(--on-accent); font-weight:600; padding:12px 22px; }
+  button:disabled { opacity:.55; cursor:default; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  #examples { display:flex; flex-wrap:wrap; gap:8px; font-size:14px; }
+  #status { min-height:24px; margin:28px 0 12px; }
+  article { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:20px; margin-bottom:16px; }
+  .question { color:var(--soft); margin-bottom:6px; }
+  .answer { font-size:20px; overflow-wrap:anywhere; }
+  .error { color:var(--bad); }
+  .scroll { overflow-x:auto; margin-top:16px; }
+  table { border-collapse:collapse; font-size:14px; font-variant-numeric:tabular-nums; }
+  th, td { text-align:left; padding:6px 18px 6px 0; border-bottom:1px solid var(--line); white-space:nowrap; }
+  details { margin-top:16px; font-size:14px; }
+  summary { cursor:pointer; color:var(--soft); }
+  pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:8px 0 0; font:13px/1.5 ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Ask the shop data</h1>
+  <p class="soft">Ask in plain English about customers, products and orders. The AI can be wrong, so check the SQL for important answers.</p>
+  <form id="form">
+    <input id="question" aria-label="Your question" placeholder="How many customers are from France?" maxlength="500" required autofocus>
+    <button>Ask</button>
+  </form>
+  <div id="examples">
+    <button type="button">How many orders were returned?</button>
+    <button type="button">Show the number of customers per country</button>
+    <button type="button">What are the 3 most expensive products?</button>
+  </div>
+  <p id="status" class="soft" role="status"></p>
+  <section id="answers" aria-live="polite"></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+
+// All text is inserted as plain text, never as HTML.
+function add(parent, tag, text, className) {
+  const el = document.createElement(tag);
+  if (text !== undefined) el.textContent = text;
+  if (className) el.className = className;
+  parent.append(el);
+  return el;
+}
+
+// Reads the event stream and returns the final answer.
+async function ask(question) {
+  const response = await fetch("/ask", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question, target_db: "shop" }),
+  });
+  if (!response.ok) throw new Error("The system answered with error " + response.status + ".");
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "", answer = null;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += value;
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith("data: {")) continue;
+      const event = JSON.parse(line.slice(6));
+      if (event.type === "error") throw new Error(event.message);
+      if (event.type === "result") answer = event.answer;
+    }
+  }
+  if (!answer) throw new Error("No answer was received. Please try again.");
+  return answer;
+}
+
+function showTable(card, answer) {
+  let rows = [];
+  try { rows = JSON.parse(answer.sql_response_from_db[0]); } catch { return; }
+  if (!Array.isArray(rows) || !rows.length) return;
+  const table = add(add(card, "div", undefined, "scroll"), "table");
+  const columns = Object.keys(rows[0]);
+  const head = add(add(table, "thead"), "tr");
+  columns.forEach(c => add(head, "th", c));
+  const body = add(table, "tbody");
+  rows.slice(0, 50).forEach(row => {
+    const tr = add(body, "tr");
+    columns.forEach(c => add(tr, "td", row[c] ?? "–"));
+  });
+  if (rows.length > 50) add(card, "p", "Showing the first 50 of " + rows.length + " rows.", "soft");
+}
+
+async function submit(question) {
+  const buttons = document.querySelectorAll("button");
+  buttons.forEach(b => b.disabled = true);
+  const start = Date.now();
+  const seconds = () => Math.round((Date.now() - start) / 1000);
+  const tick = () => $("status").textContent = "Thinking… " + seconds() + " s";
+  tick();
+  const timer = setInterval(tick, 1000);
+  const card = document.createElement("article");
+  add(card, "p", question, "question");
+  try {
+    const answer = await ask(question);
+    add(card, "p", answer.response || "The query ran. See the result below.", "answer");
+    showTable(card, answer);
+    if (answer.sql_code) {
+      const details = add(card, "details");
+      add(details, "summary", "Show the SQL");
+      add(details, "pre", answer.sql_code);
+    }
+    $("status").textContent = "Answered in " + seconds() + " s";
+  } catch (error) {
+    add(card, "p", error.message, "answer error");
+    $("status").textContent = "";
+  } finally {
+    clearInterval(timer);
+    buttons.forEach(b => b.disabled = false);
+  }
+  $("answers").prepend(card);
+}
+
+$("form").addEventListener("submit", e => { e.preventDefault(); submit($("question").value.trim()); });
+$("examples").addEventListener("click", e => {
+  if (e.target.tagName !== "BUTTON") return;
+  $("question").value = e.target.textContent;
+  submit(e.target.textContent);
+});
+</script>
+</body>
+</html>

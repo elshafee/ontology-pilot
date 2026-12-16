@@ -1,0 +1,91 @@
+# Everything stays inside a private network, except the question page (web),
+# which only this computer can open.
+x-auto-ontology: &auto-ontology
+  build: ${AUTO_ONTOLOGY_DIR:-../auto-ontology}
+  image: auto-ontology:pilot
+  environment: &settings
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run ./start.sh}
+    POSTGRES_DATABASE: auto_ontology
+    INGESTION_SERVICE_URL: http://ingestion-service:3002
+    SEMANTIC_COMPILATION_ENABLED: "true"
+    # All model calls go to the gateway, which uses local models.
+    DEFAULT_MODELS_ENDPOINT: http://gateway:8080/v1
+    DEFAULT_MODELS_API_KEY: local
+    DEFAULT_MODELS_MODEL: openai/local
+    LLM_INVOKE_TIMEOUT_S: "600"
+    SEMANTIC_LLM_MAX_INFLIGHT: "2"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: auto_ontology
+      SHOP_READER_PASSWORD: ${SHOP_PASSWORD:?run ./start.sh}
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./db/01-create-databases.sh:/docker-entrypoint-initdb.d/01-create-databases.sh:ro
+      - ./db/shop.sql:/seed/shop.sql:ro
+    healthcheck:
+      test: pg_isready -h 127.0.0.1 -U postgres
+      interval: 3s
+      retries: 20
+
+  migrate:
+    <<: *auto-ontology
+    command: migrate
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  ingestion-service:
+    <<: *auto-ontology
+    command: ingestion_service
+    healthcheck: { disable: true }
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  backend:
+    <<: *auto-ontology
+    command: server
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  gateway:
+    build: .
+    image: ontology-pilot
+    command: gateway
+    environment:
+      MODEL_RUNNER_URL: http://model-runner.docker.internal/engines/v1
+      LOCAL_CHAT_MODEL: ai/qwen3:8B-Q4_K_M
+      LOCAL_EMBED_MODEL: ai/embeddinggemma
+
+  worker:
+    build: .
+    image: ontology-pilot
+    command: worker
+    restart: unless-stopped
+    environment:
+      TEMPORAL_ADDRESS: host.docker.internal:7233
+      BACKEND_URL: http://backend:3001
+      INGESTION_URL: http://ingestion-service:3002
+      AUTO_ONTOLOGY_DB: postgres://postgres:${POSTGRES_PASSWORD}@postgres:5432/auto_ontology
+      SHOP_PASSWORD: ${SHOP_PASSWORD}
+    depends_on:
+      backend: { condition: service_healthy }
+      ingestion-service: { condition: service_started }
+
+  web:
+    build: .
+    image: ontology-pilot
+    command: web
+    ports: ["127.0.0.1:8090:8090"]
+    environment:
+      BACKEND_URL: http://backend:3001
+    depends_on:
+      backend: { condition: service_healthy }
+
+volumes:
+  data:
